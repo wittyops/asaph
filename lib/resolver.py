@@ -7,6 +7,7 @@ Asaph.
 from __future__ import annotations
 
 import os
+import re
 import time
 from dataclasses import dataclass
 
@@ -153,6 +154,24 @@ def _musicbrainz_release_search_call(artist: str, album: str) -> dict:
     raise last_exc
 
 
+_AMPERSAND_RE = re.compile(r"\s*&\s*")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _normalize_title(s: str) -> str:
+    """Canonicalize '&' vs the word 'and' before comparing titles.
+
+    Confirmed real case (review_items row #7, Donnie McClurkin): our
+    stored album name uses 'and' while MusicBrainz's own release title
+    uses '&' for the exact same album. An exact string compare treats
+    these as different titles forever, permanently stranding the review
+    row. Both are folded to ' and ' so either spelling matches."""
+    s = s.strip().lower()
+    s = _AMPERSAND_RE.sub(" and ", s)
+    s = _WHITESPACE_RE.sub(" ", s)
+    return s.strip()
+
+
 def musicbrainz_track_count(artist: str, album: str) -> int | None:
     """Looks up an album's total track count on demand via MusicBrainz's
     release search (no local lookup table existed before this -- there
@@ -168,11 +187,11 @@ def musicbrainz_track_count(artist: str, album: str) -> int | None:
     case."""
     data = _musicbrainz_release_search_call(artist, album)
     releases = data.get("releases", [])
-    artist_l, album_l = artist.strip().lower(), album.strip().lower()
+    artist_l, album_l = artist.strip().lower(), _normalize_title(album)
 
     matches = []
     for release in releases:
-        title = (release.get("title") or "").strip().lower()
+        title = _normalize_title(release.get("title") or "")
         if title != album_l:
             continue
         credits = release.get("artist-credit", [])

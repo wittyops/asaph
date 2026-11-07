@@ -82,6 +82,47 @@ def test_musicbrainz_track_count_propagates_real_api_errors(mock_call):
     except TimeoutError:
         pass
 
+@patch("resolver._musicbrainz_release_search_call")
+def test_musicbrainz_track_count_matches_ampersand_vs_and_variant(mock_call):
+    """Real-world bug (review_items row #7, Donnie McClurkin 'Psalms, Hymns
+    and Spiritual Songs' stuck in 'searching' since 2026-10-31): our stored
+    album name uses 'and' while MusicBrainz's canonical release title uses
+    '&'. These must be treated as the same title, not silently fail the
+    exact-match comparison and leave the row permanently unresolved."""
+    mock_call.return_value = {
+        "releases": [
+            {
+                "title": "Psalms, Hymns & Spiritual Songs",
+                "artist-credit": [{"name": "Donnie McClurkin"}],
+                "media": [{"track-count": 12}],
+            }
+        ]
+    }
+    assert musicbrainz_track_count("Donnie McClurkin", "Psalms, Hymns and Spiritual Songs") == 12
+
+@patch("resolver._musicbrainz_release_search_call")
+def test_musicbrainz_track_count_still_ambiguous_with_multiple_distinct_counts(mock_call):
+    """Regression guard: normalizing '&'/'and' must not paper over genuine
+    ambiguity. When MusicBrainz models a multi-disc release as separate
+    per-disc releases sharing the same title/artist (confirmed real case:
+    this exact album returns both a 12-track and a 9-track release), the
+    function must still return None rather than guess which disc."""
+    mock_call.return_value = {
+        "releases": [
+            {
+                "title": "Psalms, Hymns & Spiritual Songs",
+                "artist-credit": [{"name": "Donnie McClurkin"}],
+                "media": [{"track-count": 12}],
+            },
+            {
+                "title": "Psalms, Hymns & Spiritual Songs",
+                "artist-credit": [{"name": "Donnie McClurkin"}],
+                "media": [{"track-count": 9}],
+            },
+        ]
+    }
+    assert musicbrainz_track_count("Donnie McClurkin", "Psalms, Hymns and Spiritual Songs") is None
+
 @patch("resolver.time.sleep")
 @patch("resolver.requests.get")
 def test_release_search_retries_on_503_then_succeeds(mock_get, mock_sleep):

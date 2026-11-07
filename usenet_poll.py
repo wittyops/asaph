@@ -19,7 +19,7 @@ wrong on bad information means demoting a possibly-fine library file.
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from lib.resolver import musicbrainz_track_count
@@ -33,6 +33,14 @@ from usenet_flow import (
     sabnzbd_queue,
     supersede,
 )
+
+# A row whose grab SABnzbd already reports Completed, but whose
+# MusicBrainz track-count lookup keeps coming back ambiguous/not-found,
+# would otherwise retry silently forever (see expected_count is None
+# below) -- found live 2026-11-07 via review_items row #7 (Donnie
+# McClurkin), stuck in 'searching' since 2026-10-31 with zero visibility
+# that it was permanently wedged rather than still genuinely in flight.
+STALE_SEARCHING_DAYS = 3
 
 
 def _check_promoted_metadata(final_dir: Path) -> tuple[bool, str]:
@@ -104,12 +112,12 @@ def poll_searching_items(
     # locked" -- see health_scan.py's matching change (Fix 4).
     conn = sqlite3.connect(str(db_path), timeout=30)
     rows = conn.execute(
-        "SELECT id, path, artist, album, nzo_id FROM review_items WHERE status='searching'"
+        "SELECT id, path, artist, album, nzo_id, flagged_at FROM review_items WHERE status='searching'"
     ).fetchall()
 
     summary = {"resolved": 0, "still_searching": 0, "errors": 0}
 
-    for item_id, path, artist, album, nzo_id in rows:
+    for item_id, path, artist, album, nzo_id, flagged_at in rows:
         if not artist or not album or not nzo_id:
             summary["still_searching"] += 1
             continue
@@ -169,7 +177,36 @@ def poll_searching_items(
             summary["errors"] += 1
             continue
         if expected_count is None:
-            summary["still_searching"] += 1
+            try:
+                flagged_dt = datetime.fromisoformat(flagged_at)
+            except (TypeError, ValueError):
+                flagged_dt = None
+            stale = (
+                flagged_dt is not None
+                and (datetime.now(timezone.utc) - flagged_dt) >= timedelta(days=STALE_SEARCHING_DAYS)
+            )
+            if not stale:
+                summary["still_searching"] += 1
+                continue
+            # Grab is confirmed Completed (checked above) but the track
+            # count has stayed ambiguous/not-found for days -- surface it
+            # for a human instead of retrying forever. No files are
+            # touched: expected_count was never resolved, so nothing was
+            # staged or renamed, same safety posture as the API-error path.
+            try:
+                conn.execute(
+                    "UPDATE review_items SET status='pending', reason=reason || ? WHERE id=?",
+                    (f" [usenet grab complete, but MusicBrainz track count "
+                     f"ambiguous/not found after {STALE_SEARCHING_DAYS}+ days -- "
+                     f"needs manual review]", item_id),
+                )
+                conn.commit()
+            except Exception as e:
+                summary["errors"] += 1
+                print(f"usenet_poll: row {item_id} stale-escalation UPDATE failed "
+                      f"(no files moved for this row, safe to retry next cycle): {e}")
+                continue
+            summary["resolved"] += 1
             continue
 
         storage = history_slot.get("storage")

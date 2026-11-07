@@ -1,7 +1,7 @@
 # test_usenet_poll.py
 import sqlite3
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,7 +15,8 @@ from usenet_poll import poll_searching_items
 SABNZBD_PREFIX = Path("/data/usenet/complete/asaph-staging")
 
 
-def _seed_searching_row(db_path, artist="Bizzle", album="Nonstop", path=None, nzo_id: str | None = "nzo-1"):
+def _seed_searching_row(db_path, artist="Bizzle", album="Nonstop", path=None,
+                         nzo_id: str | None = "nzo-1", flagged_at: str | None = None):
     if path is None:
         path = "/library/Bizzle/Non-Album/Warriors.flac"
     conn = sqlite3.connect(str(db_path))
@@ -31,7 +32,7 @@ def _seed_searching_row(db_path, artist="Bizzle", album="Nonstop", path=None, nz
         "INSERT INTO review_items (path, reason, status, flagged_at, artist, album, nzo_id) "
         "VALUES (?,?,?,?,?,?,?)",
         (str(path), "failed decode scan", "searching",
-         datetime.now(timezone.utc).isoformat(), artist, album, nzo_id),
+         flagged_at or datetime.now(timezone.utc).isoformat(), artist, album, nzo_id),
     )
     conn.commit()
     row_id = conn.execute("SELECT id FROM review_items").fetchone()[0]
@@ -423,6 +424,84 @@ def test_one_row_update_failure_does_not_lose_other_rows_committed_same_cycle(mo
     # same cycle -- proves per-row commit, not one commit at the very end.
     assert status_a == "resolved"
     assert status_b == "searching"
+
+
+@patch("usenet_poll.musicbrainz_track_count")
+@patch("usenet_poll.sabnzbd_history")
+@patch("usenet_poll.sabnzbd_queue")
+def test_stale_ambiguous_musicbrainz_lookup_escalates_to_pending(mock_queue, mock_history, mock_count, tmp_path):
+    """Real-world bug (review_items row #7, Donnie McClurkin): a 'searching'
+    row whose grab finished days ago but whose MusicBrainz track-count
+    lookup keeps returning None (ambiguous/not found -- e.g. a multi-disc
+    release MusicBrainz models as separate per-disc releases) must
+    eventually surface in the human review queue instead of being
+    silently retried forever with zero visibility that it's stuck."""
+    db_path = tmp_path / "review.db"
+    old_dir = tmp_path / "library" / "Donnie McClurkin" / "Psalms, Hymns and Spiritual Songs"
+    old_flagged_at = (datetime.now(timezone.utc) - timedelta(days=5)).isoformat()
+    row_id = _seed_searching_row(
+        db_path, artist="Donnie McClurkin", album="Psalms, Hymns and Spiritual Songs",
+        path=old_dir / ".asaph-watchlist", flagged_at=old_flagged_at,
+    )
+    mock_queue.return_value = []
+    mock_count.return_value = None  # ambiguous, same as the real MusicBrainz response
+
+    sab_dir = SABNZBD_PREFIX / "Some.Release.Folder"
+    real_sab_dir = tmp_path / "staging" / "Some.Release.Folder"
+    real_sab_dir.mkdir(parents=True)
+    _make_valid_flac(real_sab_dir / "01.flac")
+    mock_history.return_value = [
+        {"nzo_id": "nzo-1", "status": "Completed", "storage": str(sab_dir)},
+    ]
+
+    result = _poll(db_path, tmp_path)
+
+    # "resolved" here means the poll acted on the row this cycle, same
+    # precedent as the metadata-gap-leaves-status-pending case above --
+    # it does not mean the DB status ends up literally 'resolved'.
+    assert result == {"resolved": 1, "still_searching": 0, "errors": 0}
+    row = sqlite3.connect(str(db_path)).execute(
+        "SELECT status, reason FROM review_items WHERE id=?", (row_id,)
+    ).fetchone()
+    assert row[0] == "pending"
+    assert "ambiguous" in row[1].lower() or "not found" in row[1].lower()
+    # expected_count was never resolved -- nothing should have been staged
+    # or moved, same safety posture as the existing API-error test.
+    assert real_sab_dir.exists()
+    assert (real_sab_dir / "01.flac").exists()
+
+
+@patch("usenet_poll.musicbrainz_track_count")
+@patch("usenet_poll.sabnzbd_history")
+@patch("usenet_poll.sabnzbd_queue")
+def test_fresh_ambiguous_musicbrainz_lookup_stays_still_searching(mock_queue, mock_history, mock_count, tmp_path):
+    """Regression guard: the new staleness escalation must not change
+    behavior for a row that only just started -- an ambiguous lookup on a
+    fresh grab is still the normal, expected 'wait and retry' case."""
+    db_path = tmp_path / "review.db"
+    old_dir = tmp_path / "library" / "Donnie McClurkin" / "Psalms, Hymns and Spiritual Songs"
+    row_id = _seed_searching_row(
+        db_path, artist="Donnie McClurkin", album="Psalms, Hymns and Spiritual Songs",
+        path=old_dir / ".asaph-watchlist",
+    )
+    mock_queue.return_value = []
+    mock_count.return_value = None
+
+    sab_dir = SABNZBD_PREFIX / "Some.Release.Folder"
+    real_sab_dir = tmp_path / "staging" / "Some.Release.Folder"
+    real_sab_dir.mkdir(parents=True)
+    _make_valid_flac(real_sab_dir / "01.flac")
+    mock_history.return_value = [
+        {"nzo_id": "nzo-1", "status": "Completed", "storage": str(sab_dir)},
+    ]
+
+    result = _poll(db_path, tmp_path)
+
+    assert result == {"resolved": 0, "still_searching": 1, "errors": 0}
+    status = sqlite3.connect(str(db_path)).execute(
+        "SELECT status FROM review_items WHERE id=?", (row_id,)
+    ).fetchone()[0]
+    assert status == "searching"
 
 
 def test_row_without_nzo_id_stays_searching(tmp_path):

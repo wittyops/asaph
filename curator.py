@@ -34,7 +34,16 @@ LIBRARY_PATHS = [p for p in [
 
 INGRESS_PATH = Path("/ingress")
 STATE_DB = Path("/state/curator.db")
-QUARANTINE_PATH = INGRESS_PATH / "quarantine"
+# Deliberately OUTSIDE /ingress (2026-11-21, see
+# project_asaph_quarantine_syncthing_wipe_2026_11_21 memory): /ingress is
+# entirely a Syncthing receive-only shared folder (phone + laptop as
+# senders). A file quarantined here only ever exists on this server, so
+# every receive-only revert treated it as a local-only extra and removed
+# it — confirmed via curator.db: 81/81 historical quarantine records had
+# no file left on disk, none of them recovered via Syncthing versioning
+# either. /quarantine is a dedicated host path, same pattern as
+# /superseded, never shared with Syncthing.
+QUARANTINE_PATH = Path("/quarantine")
 REVIEW_DB = Path("/state/review.db")
 
 NAVIDROME_HOST = os.environ.get("NAVIDROME_HOST", "http://10.10.30.250:4533")

@@ -57,6 +57,13 @@ STALE_INGRESS_HOURS = int(os.environ.get("STALE_INGRESS_HOURS", "4"))
 SCAN_INTERVAL_HOURS = int(os.environ.get("SCAN_INTERVAL_HOURS", "6"))
 API_PORT = int(os.environ.get("API_PORT", "9000"))
 
+# ── Honcho (reasoning layer, additive — see wn-honcho-bridge-01/README.md) ────
+# Asaph rides the same /capture endpoint Enoch/Lazarus/Bezalel already use,
+# as its own peer id ("asaph"). Leave HONCHO_BRIDGE_URL blank to disable
+# entirely — honcho_capture() below is fire-and-forget and never raises.
+HONCHO_BRIDGE_URL = os.environ.get("HONCHO_BRIDGE_URL", "")
+HONCHO_BRIDGE_API_KEY = os.environ.get("HONCHO_BRIDGE_API_KEY", "")  # nosemgrep
+
 AUDIO_EXTENSIONS = {'.flac', '.mp3', '.m4a', '.ogg', '.opus', '.wav', '.aac'}
 
 logging.basicConfig(
@@ -156,6 +163,38 @@ def ntfy_send(title, body, priority="default", tags=None):
         )
     except Exception as e:
         log.error(f"ntfy send failed: {e}")
+
+# ── Honcho ───────────────────────────────────────────────────────────────────
+
+def honcho_capture(session_id, summary):
+    """Fire-and-forget capture of one scan's summary as the 'asaph' peer.
+    Mirrors wn-hermes-01's _honcho_capture() shape (same bridge, same
+    agent_peer_id extension point) but synchronous, since this whole
+    service is Flask/requests, not FastAPI/httpx. Run in a background
+    thread so a slow/unreachable bridge never delays the scan loop."""
+    if not HONCHO_BRIDGE_URL:
+        return
+
+    def _send():
+        try:
+            headers = {"Content-Type": "application/json"}
+            if HONCHO_BRIDGE_API_KEY:
+                headers["X-API-Key"] = HONCHO_BRIDGE_API_KEY
+            http_requests.post(
+                f"{HONCHO_BRIDGE_URL}/capture",
+                json={
+                    "session_id": session_id,
+                    "tony_messages": [],
+                    "agent_peer_id": "asaph",
+                    "agent_messages": [summary],
+                },
+                headers=headers,
+                timeout=5,
+            )
+        except Exception as e:
+            log.debug(f"honcho capture skipped: {e}")
+
+    threading.Thread(target=_send, daemon=True).start()
 
 # ── Audio Integrity ───────────────────────────────────────────────────────────
 
@@ -510,6 +549,16 @@ def run_full_scan():
             state["last_report"] = report
             state["status"] = "idle"
             state["scan_in_progress"] = False
+
+        honcho_capture(
+            f"asaph-scan-{report['started_at']}",
+            f"Scan finished: {file_count} library files ({checked} re-checked), "
+            f"{len(report['corrupt'])} corrupt, {len(report['metadata_issues'])} metadata gaps, "
+            f"{len(report['stale_ingress'])} stale ingress, "
+            f"{len(report['quarantined_this_run'])} quarantined, "
+            f"{len(report['ingress_duplicates'])} duplicate groups, "
+            f"{len(report['library_clashes'])} library clashes.",
+        )
 
     except Exception as e:
         log.error(f"Scan error: {e}", exc_info=True)
